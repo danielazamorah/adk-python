@@ -221,3 +221,131 @@ build an `LlmEventSummarizer` from the root agent's model.
 ## Related samples
 
 *   [Application configuration](../../../../contributing/samples/core/app)
+
+## Users need clearer documentation about errors.
+## Documentation gap
+
+20 recent issues appear related to errors: Live mode: tool_call can be silently dropped when co-framed with turn_complete in gemini_llm_connection.py; contents rearrange still raises on id-less / unmatched trailing function responses (follow-up to orphan FR prune); output_schema validation dumps in pydantic python mode, so the node result is not JSON-serializable
+
+**Question the documentation needs to answer:** Users need clearer documentation about errors.
+
+## Resolution
+
+From [issue #6615](https://github.com/google/adk-python/issues/6615):
+
+Check `message.tool_call` independently of the `turn_complete` branch's `break` (e.g. before the break, or restructure so the two are not mutually exclusive within one message's processing), so a `tool_call` co-framed with `turn_complete` is never skipped.
+
+## Evidence from the issues
+
+### #6615: Live mode: tool_call can be silently dropped when co-framed with turn_complete in gemini_llm_connection.py
+
+### Description
+
+In `google/adk/models/gemini_llm_connection.py`, `receive()`'s handling of `message.server_content` (the `if message.server_content:` block starting around line 314) ends its `turn_complete` handling with an unconditional `break` around line 538. The sibling `if message.tool_call:` handler sits at ~line 562 — a separate top-level branch only reached if the loop hasn't already `break`-ed out.
+
+If a single Live API server message carries both `serverContent.turnComplete=true` **and** a populated `toolCall` in the same frame, the `tool_call` branch is never reached and the function call is silently dropped — no exception, no log line, nothing observable except a missing function call downstream. The wire protocol appears to allow this framing (both fields are independent keys on one server message per the converter mapping in `google-genai`'s live converters).
+
+### How we found it
+
+We were chasing an intermittent bug where a Gemini Live model would compose a function call in its own `thinking` output (via `include_thoughts=True`) but the corresponding tool call never arrived client-side. Static reading of the installed `google-adk==2.5.0` source turned up this real or…
+
+### #6751: contents rearrange still raises on id-less / unmatched trailing function responses (follow-up to orphan FR prune)
+
+### Describe the Bug
+
+`#6582` / `73e8625` added `_drop_orphaned_function_responses`, which correctly prunes **id'd** function responses with no matching function call before contents assembly.
+
+Two gaps remain and can still permanently poison a session (raise happens in request preprocessing, before any user callback):
+
+1. **`_rearrange_events_for_latest_function_response` still raises** `ValueError: No function call event found for function responses ids: ...` when it cannot pair the trailing FR event. `@GWeale` noted on `#6587` that this rearrange-path drop is still worth having as defense in depth (`main` only prunes responses that carry an id).
+2. **Id-less / empty-id trailing FRs are intentionally skipped by the prune helper** (`if response.id`), but then rearrange adds `None` / `''` into the id set and raises — so sessions with stripped or missing FR ids still die on the next turn.
+
+Related hole: when rearrange finds a matching FC event but the trailing FR event also carries unmatched ids (`Last response event should only contain the responses...`), it still raises instead of dropping the unmatched parts.
+
+### Steps to Reproduce
+
+```python
+from google.adk.events.event import…
+
+### #6747: output_schema validation dumps in pydantic python mode, so the node result is not JSON-serializable
+
+🔴 Required Information
+
+Describe the Bug:
+
+BaseNode._validate_schema documents that validated BaseModel instances are converted to dicts "to keep
+Event.output JSON-serializable", but the conversion calls model_dump() — pydantic's python mode.
+Python mode preserves Decimal, datetime, UUID and non-str Enum members, and skips any serializer
+registered with when_used="json". The resulting dict is therefore not JSON-serializable, which is the
+opposite of the documented intent.
+
+The docstring and the implementation contradict each other:
+
+# src/google/adk/workflow/_base_node.py
+  def _validate_schema(self, data: Any, schema: Any) -> Any:
+    """...  Any BaseModel instances in the validated
+    result are converted to dicts via ``model_dump()`` to keep
+    ``Event.output`` JSON-serializable.
+    """
+    ...
+    validated = TypeAdapter(schema).validate_python(data)
+    return self._to_serializable(validated)
+
+  @staticmethod
+  def _to_serializable(data: Any) -> Any:
+    """Converts BaseModel instances to dicts recursively."""
+    if isinstance(data, BaseModel):
+      return data.model_dump()          # <-- python mode
+
+Both validation paths reach it: _validate_input_data → _validate_schema…
+
+### #6748: Applications cannot influence what a toolset contributes when tool listing fails (per-user OAuth MCP servers)
+
+**Is your feature request related to a problem? Please describe.**
+
+The context is per-user OAuth (3LO) MCP servers: each end user must individually
+authorize the remote server, and until they do, McpToolset tool listing fails with
+HTTP 401. This is not an outage — it is the expected steady state for every user who
+has not connected yet, and the product requirement is to prompt that user to connect.
+
+Since 2.7.0, SkillToolset._resolve_additional_tools_from_state gathers with
+return_exceptions=True and skips a failing toolset with a warning. That isolation is
+right for what it targets: one unreachable server must not take down unrelated tools.
+The side effect for the 3LO case is that the failing toolset's own tools disappear
+silently. Skill adk_additional_tools are resolved by name against the candidate pool,
+so the names served by that MCP server never enter the pool. The model therefore has
+no tool to call, never observes an authorization error, and has no way to ask the user
+to authorize. The user is simply told the capability does not exist.
+
+#4300 was closed with the guidance to wrap the get_tools() call in try/except
+ConnectionError. That works when the application calls get_t…
+
+### #6742: LiteLLM tool call ids carry the embedded Gemini thought signature
+
+## 🔴 Required Information
+
+**Describe the Bug:**
+
+LiteLLM embeds a Gemini `thought_signature` inside the tool call id, separated by `__thought__` (see `_THOUGHT_SIGNATURE_SEPARATOR`). `_message_to_generate_content_response` already extracts that signature onto `part.thought_signature`, but then assigns the **raw** id to `part.function_call.id`:
+
+```python
+thought_signature = _extract_thought_signature_from_tool_call(tool_call)
+part = types.Part.from_function_call(...)
+part.function_call.id = tool_call.id      # still "call_abc__thought__AY89a18..."
+if thought_signature:
+    part.thought_signature = thought_signature
+```
+
+So every consumer of `function_call_id` gets several hundred characters of base64 glued onto the real id:
+
+```
+call_abc__thought__AY89a18qpllj6mkpxPjhFEcbBbtEsqy4Ia4Eam2lD_NsoZ...
+```
+
+In practice it leaks into logs, into any UI that displays a tool call id, and into anything that derives a name from one.
+
+**Steps to Reproduce:**
+
+1. Run an agent on `LiteLlm(model="vertex_ai/gemini-3.5-flash")` (any Gemini model through LiteLLM) with a tool.
+2. Prompt it so the model both thinks and calls the tool.
+3. Inspect `part.function_call.id` on the resulting event, or anyth…
